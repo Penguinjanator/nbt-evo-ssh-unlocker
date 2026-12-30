@@ -12,17 +12,12 @@ What it does:
   --revert   flash the byte-exact STOCK starter.cfg instead (undo; same LIVE path)
   --selftest offline self-check: L3 sign round-trips + both inlined blobs pass their sha256
 
-VERSION: the inlined containers carry the 007.051.002 starter.cfg, which is byte-identical across the
-whole NBT-Evo 007.xxx family (007_001_016 / 030 / 039 / 049 / 051). Do NOT flash onto a 001_05x unit
-(different starter.cfg). The tool reads VIN for logging and warns; it cannot read the exact build, so
-confirm the HU is a 007.xxx before --commit.
-
-SAFETY: LIVE-DIRECT write — a bad/wrong-version starter.cfg fails the NEXT boot. This same script IS its
-own recovery (`--revert` re-flashes the stock cfg). Run detached (nohup/setsid) so an SSH drop can't tear
-the write; the torn-write window is sub-second (CHBJobFileCopy O_TRUNCs+writes only after transferExit).
-Serial/eMMC is the ultimate backstop. The L3 key here is the owner's OWN car key — keep this file private.
+The bundled configuration is from 007.051.002. VIN and diagnostic state cannot
+establish firmware compatibility. Even an aborted attempt can leave the display
+black. Do not repeat a flash or use --revert to clear transport mode.
 """
 import argparse, base64, gzip, hashlib, socket, struct, sys, threading, time
+from typing import NamedTuple, Optional
 
 # ===================================================================== INLINED L3 FLASH-AUTH KEY
 # Owner-local NBT-Evo (BTLD 00001FFD) Level-3 BMWSigVerify key, pre-unwrapped from PSdZData
@@ -134,7 +129,7 @@ class HSFZ:
         return buf
     def send_only(self, target, uds):
         self._send(target, uds)
-    def recv_resp(self, deadline=None, p2=None, p2star=None):
+    def recv_resp(self, deadline=None, p2=None, p2star=None, expected_src=None):
         """BMW P2/P2* windowing: skip ack (0x0002) + async TP ack (0x7E); on 7F xx 78 responsePending
            extend the window by P2*; raise TimeoutError when the window expires."""
         p2     = P2_MAX  if p2     is None else p2
@@ -152,7 +147,9 @@ class HSFZ:
                 ctrl, src, tgt, resp = self._recv_one()
             except socket.timeout:
                 raise TimeoutError("no HSFZ response (socket timeout)")
-            if ctrl == 0x0002:
+            if ctrl != 0x0001 or tgt != self.tester:
+                continue
+            if expected_src is not None and src != expected_src:
                 continue
             if not resp:
                 continue
@@ -164,7 +161,7 @@ class HSFZ:
             return resp
     def request(self, target, uds):
         self.send_only(target, uds)
-        return self.recv_resp()
+        return self.recv_resp(expected_src=target)
     def start_tester_present(self, period=None, target=ADDR_FUNC, log=None):
         if self._tp_thread is not None:
             return
@@ -243,6 +240,7 @@ def parse_block_length(rd_resp, default=0x400, ceiling=MAX_BLOCKSIZE_PROGMODE):
 
 # ===================================================================== prog-mode (port of nbt_progmode)
 HU = ADDR_HU
+DEFAULT_SESSION = bytes([0x10, 0x01])
 EXT_SESSION  = bytes([0x10, 0x03]); PROG_SESSION = bytes([0x10, 0x02]); HARD_RESET = bytes([0x11, 0x01])
 ENERGY_ON = bytes.fromhex("31010F0C03"); ENERGY_OFF = bytes.fromhex("31010F0C00")
 DTC_OFF = bytes.fromhex("8502"); DTC_ON = bytes.fromhex("8501")
@@ -251,8 +249,10 @@ EXT_SET_01 = bytes.fromhex("3101100301"); EXT_SET_OFF = bytes.fromhex("310110030
 ACT_APP_MODE = bytes.fromhex("3101100F")
 READ_ENERGY = bytes.fromhex("22100A"); READ_EXTMODE = bytes.fromhex("22100E")
 READ_FTIMING = bytes.fromhex("222504"); READ_RASS = bytes.fromhex("22F100"); READ_ADS = bytes.fromhex("22F186")
+READ_ACTIVE_DTCS = bytes.fromhex("190201")  # reportDTCByStatusMask: testFailed
+TRANSPORT_DTC = bytes.fromhex("026300")
 
-_READS = (READ_ENERGY, READ_EXTMODE, READ_FTIMING, READ_RASS, READ_ADS)
+_READS = (READ_ENERGY, READ_EXTMODE, READ_FTIMING, READ_RASS, READ_ADS, READ_ACTIVE_DTCS)
 _WRITES = (ENERGY_ON, ENERGY_OFF, DTC_OFF, DTC_ON, COMM_QUIET, COMM_NORMAL, EXT_SET_01, EXT_SET_OFF, ACT_APP_MODE)
 def _guard(u):
     u = bytes(u); sid = u[0] if u else -1
@@ -272,32 +272,100 @@ def _gtx(h, u, label, log):
     else:
         log("  [tx] %-30s -> %s" % (label, r[:12].hex()))
     return r
-def _ispos(r): return r is not None and r[0] != 0x7F
-def _val(r): return r[-1] if _ispos(r) and r[0] == 0x62 else None
+
+
+def _ack(h, request, label, log):
+    r = _gtx(h, request, label, log)
+    # RoutineControl echoes the subfunction and routine ID; the other
+    # controls here echo the subfunction. A late reply to another request
+    # must never authorize the next step.
+    echo = request[1:4] if request[0] == 0x31 else request[1:2]
+    return bool(r and r.startswith(bytes([request[0] + 0x40]) + echo))
+
+
+def _read_byte(h, request, label, log):
+    r = _gtx(h, request, label, log)
+    if not r or len(r) < 4 or not r.startswith(b"\x62" + request[1:]):
+        return None
+    # F186 can include a second status byte, e.g. 62 F1 86 01 81.
+    if len(r) != 4 and not (request == READ_ADS and len(r) == 5):
+        return None
+    return r[3]
+
+
+def _transport_active(h, log):
+    r = _gtx(h, READ_ACTIVE_DTCS, "Read active DTCs", log)
+    if (not r or len(r) < 3 or r[:2] != b"\x59\x02"
+            or not (r[2] & 1) or (len(r) - 3) % 4):
+        return None
+    return any(r[i:i+3] == TRANSPORT_DTC and r[i+3] & 1 for i in range(3, len(r), 4))
+
+
+class HUStatus(NamedTuple):
+    session: Optional[int]
+    energy: Optional[int]
+    extended: Optional[int]
+    transport_active: Optional[bool]
+
+    @property
+    def normal(self):
+        return (self.session == 1 and self.energy == 0 and self.extended == 0
+                and self.transport_active is False)
+
+    @property
+    def can_recover(self):
+        return (self.session == 1 and self.extended in (0, 1)
+                and self.energy in (0, 1, 2, 3) and self.transport_active is not None
+                and (self.energy == 3 or self.transport_active))
+
+    def __str__(self):
+        flags = tuple("?" if x is None else "%02X" % x for x in self[:3])
+        fault = {True: "active", False: "inactive", None: "unknown"}[self.transport_active]
+        return "session=%s energy=%s extended=%s 026300=%s" % (*flags, fault)
+
+
+def read_hu_status(h, log=print, *, session=None):
+    if session is None:
+        session = _read_byte(h, READ_ADS, "Session", log)
+    if session not in (1, 3):
+        status = HUStatus(session, None, None, None)
+    else:
+        status = HUStatus(
+            session,
+            _read_byte(h, READ_ENERGY, "EnergyMode", log),
+            _read_byte(h, READ_EXTMODE, "ExtendedMode", log),
+            _transport_active(h, log),
+        )
+    log(f"  HU: {status}")
+    return status
+
 
 def enter_progmode(h, reset_timeout, log=print):
     log("== STEP 1: extended session + flash timing ==")
-    _gtx(h, EXT_SESSION, "10 03 ExtendedSession", log)
+    if not _ack(h, EXT_SESSION, "10 03 ExtendedSession", log):
+        return False
     _gtx(h, READ_FTIMING, "22 2504 FlashTiming", log)
     log("== STEP 2: ActivateFlashMode (EnergyMode=Flash) ==")
-    if not _ispos(_gtx(h, ENERGY_ON, "31 01 0F0C 03 ActivateFlash", log)):
+    if not _ack(h, ENERGY_ON, "31 01 0F0C 03 ActivateFlash", log):
         log("  *** HU refused 0F0C 03 — abort. ***"); return False
-    if _val(_gtx(h, READ_ENERGY, "22 10 0A EnergyMode", log)) in (None, 0x00):
+    if _read_byte(h, READ_ENERGY, "22 10 0A EnergyMode", log) != 0x03:
         log("  *** EnergyMode not set — abort. ***"); return False
     log("== STEP 3: DTC off + CommunicationControl quiet ==")
-    _gtx(h, DTC_OFF, "85 02 ControlDTCSetting off", log)
-    r = _gtx(h, COMM_QUIET, "28 03 01 CommControl quiet", log)
-    if r is not None and is_neg(r) and len(r) > 2 and r[2] == 0x22:
-        log("  *** 28 03 01 -> 0x22 (unexpected) ***")
+    if not _ack(h, DTC_OFF, "85 02 ControlDTCSetting off", log):
+        return False
+    if not _ack(h, COMM_QUIET, "28 03 01 CommControl quiet", log):
+        log("  *** Communication control not confirmed. Aborting. ***")
+        return False
     _gtx(h, READ_RASS, "22 F100 sub-state", log)
     log("== STEP 4: SetExtendedMode (31 01 1003 01) ==")
-    r = _gtx(h, EXT_SET_01, "31 01 1003 01 SetExtMode", log)
-    if r is None or is_neg(r):
-        nrc = r[2] if r and len(r) > 2 else 0
-        log("  *** SetExtendedMode NRC 0x%02X — abort. ***" % nrc); return False
-    _gtx(h, READ_EXTMODE, "22 10 0E ExtendedMode", log)
+    if not _ack(h, EXT_SET_01, "31 01 1003 01 SetExtMode", log):
+        return False
+    if _read_byte(h, READ_EXTMODE, "22 10 0E ExtendedMode", log) != 1:
+        log("  *** Extended mode not confirmed. Aborting. ***")
+        return False
     log("== STEP 5: programmingSession (10 02; HU self-reboots app->bootloader; poll 22 F186) ==")
-    _gtx(h, EXT_SESSION, "10 03", log)
+    if not _ack(h, EXT_SESSION, "10 03", log):
+        return False
     _gtx(h, READ_FTIMING, "22 2504 FlashTiming", log)
     r = _gtx(h, PROG_SESSION, "10 02 ProgrammingSession", log)
     if r is not None and is_neg(r) and len(r) > 2 and r[2] == 0x22:
@@ -310,10 +378,10 @@ def enter_progmode(h, reset_timeout, log=print):
         time.sleep(1.0)
         try:
             h.open()
-            rr = h.request(HU, _guard(READ_ADS))
-            if _ispos(rr) and rr[0] == 0x62 and len(rr) >= 4:
-                sess = rr[3]
+            sess = _read_byte(h, READ_ADS, "Session", log)
+            if sess is not None:
                 log("  [..] HU answering after %.0fs: session 0x%02X" % (time.time() - t0, sess)); break
+            h.close()
         except Exception:
             try: h.close()
             except Exception: pass
@@ -324,59 +392,123 @@ def enter_progmode(h, reset_timeout, log=print):
         log("  HU rebooted to session 0x%02X (not 0x02) — not in bootloader." % sess); return False
     log("  *** HU did not answer 22 F186 within %ds. ***" % reset_timeout); return False
 
-def _reopen(h):
-    try: h.close()
-    except Exception: pass
-    try: h.open()
-    except Exception: pass
+RECOVERY_ADVICE = ("Normal HU operation is unconfirmed. Do not retry a flash or revert. "
+                   "Check fault 026300 and transport mode with BMW ISTA.")
 
-def _read_state(h, label, log):
-    """22 F186 -> HU state byte (01 app, 02 programming/bootloader, 03 flash transition)."""
-    r = _gtx(h, READ_ADS, label, log)
-    return r[3] if _ispos(r) and r[0] == 0x62 and len(r) >= 4 else None
+
+def _reconnect(h, log):
+    try:
+        h.close()
+        h.open()
+        return True
+    except OSError as exc:
+        log("  Reconnect failed: %s" % exc)
+        return False
+
+
+def _verify_after_reset(h, log):
+    # A default diagnostic session alone was reported even on black screens (#6).
+    deadline = time.monotonic() + 25
+    while time.monotonic() < deadline:
+        time.sleep(2)
+        if not _reconnect(h, log):
+            continue
+        status = read_hu_status(h, log)
+        if status.normal:
+            return True
+        if status.session == 1 and None not in status:
+            break
+    log("  *** HU did not confirm normal mode after reset. ***")
+    return False
+
+
+def _clear_modes(h, log, transport_active):
+    extended = _read_byte(h, READ_EXTMODE, "ExtendedMode", log)
+    if extended == 1:
+        if not _ack(h, EXT_SET_OFF, "ExtModeOff", log):
+            return False
+        extended = _read_byte(h, READ_EXTMODE, "ExtendedMode", log)
+    if extended != 0:
+        return False
+
+    energy = _read_byte(h, READ_ENERGY, "EnergyMode", log)
+    if energy not in (0, 1, 2, 3) or (energy in (1, 2) and not transport_active):
+        return False
+    if energy != 0 or transport_active:
+        if not _ack(h, ENERGY_OFF, "EnergyOff", log):
+            return False
+        energy = _read_byte(h, READ_ENERGY, "EnergyMode", log)
+    return energy == 0 and _read_byte(h, READ_EXTMODE, "ExtendedMode", log) == 0
+
+
+def _restore_normal(h, log, *, restore_controls, reset, transport_active=False):
+    if not _ack(h, EXT_SESSION, "ExtendedSession", log):
+        return False
+
+    controls_ok = True
+    if restore_controls:
+        # Undo both controls before requesting normal energy. DTC_ON resumes
+        # fault recording; it does not erase the HU's diagnostic history.
+        comm_ok = _ack(h, COMM_NORMAL, "CommNormal", log)
+        dtc_ok = _ack(h, DTC_ON, "DTC on", log)
+        controls_ok = comm_ok and dtc_ok
+    clean = _clear_modes(h, log, transport_active) and controls_ok
+    if clean and reset:
+        if not _ack(h, HARD_RESET, "Reset HU", log):
+            return False
+        return _verify_after_reset(h, log)
+
+    # End our diagnostic session even if EnergyOff was refused. Never force
+    # a reset with dirty/unknown registers or retry a rejected write in a loop.
+    if not clean:
+        log("  *** Normal mode not confirmed. No reset sent. ***")
+    ended = _ack(h, DEFAULT_SESSION, "DefaultSession", log)
+    status = read_hu_status(h, log)
+    return clean and ended and status.normal
+
+
+def exit_transport_mode(h, log=print):
+    """Manual recovery only. Never enter programming or activate an application."""
+    status = read_hu_status(h, log)
+    if status.normal:
+        log("  HU already reports normal mode. No changes made.")
+        return True
+    if not status.can_recover:
+        log("  *** Recovery refused: no confirmed transport fault or residual flash "
+            "mode in an idle HU. No changes made. ***")
+        return False
+    return _restore_normal(h, log, restore_controls=False, reset=True,
+                           transport_active=status.transport_active)
+
 
 def teardown(h, log=print):
-    """Restore the HU app after any abort.
-       Never wait for session 0x01 while EnergyMode is still Flash: in that state the HU
-       cannot return to the app on its own, so the old code deadlocked and left the unit on
-       a black screen. Clear EnergyMode/ExtendedMode first, then reset. If the registers do
-       not read back clean we still force a reset — leaving the HU in EnergyMode=Flash is a
-       guaranteed black screen, while a reset lets it boot the app again."""
-    log("== TEARDOWN: restore HU to normal app ==")
-    _reopen(h); _gtx(h, ACT_APP_MODE, "31 01 100F ActAppMode", log)
-    en_ok = ext_ok = False; st = None
-    for _ in range(6):
-        _reopen(h)
-        _gtx(h, EXT_SESSION, "10 03 ExtendedSession", log)
-        _gtx(h, ENERGY_OFF, "31 01 0F0C 00 EnergyOff", log)
-        en_ok = (_val(_gtx(h, READ_ENERGY, "22 100A EnergyMode", log)) == 0x00)
-        _gtx(h, EXT_SET_OFF, "31 01 1003 00 ExtModeOff", log)
-        ext_ok = (_val(_gtx(h, READ_EXTMODE, "22 100E ExtendedMode", log)) == 0x00)
-        st = _read_state(h, "22 F186 (state)", log)
-        if (en_ok and ext_ok) or st == 0x01:
-            break
-        time.sleep(2.0)
-    _gtx(h, COMM_NORMAL, "28 00 01 CommNormal", log)
-    _gtx(h, DTC_ON, "85 01 DTC on", log)
-    if (en_ok and ext_ok) or st == 0x01:
-        _gtx(h, HARD_RESET, "11 01 reset -> clean app", log); return True
-    log("  *** NOT clean (energy=%s ext=%s state=%s) — forcing reset to exit flash mode. ***"
-        % ("00" if en_ok else "!=00", "00" if ext_ok else "!=00", "?" if st is None else "0x%02X" % st))
-    _gtx(h, HARD_RESET, "11 01 reset (force exit flash mode)", log)
-    try: h.close()
-    except Exception: pass
-    t0 = time.time()
-    while time.time() - t0 < 25:
-        time.sleep(2.0)
-        try:
-            h.open()
-            if _read_state(h, "22 F186 (after reset)", log) == 0x01:
-                log("  [..] back in app (session 01) after force reset (%.0fs)" % (time.time() - t0)); return True
-        except Exception:
-            try: h.close()
-            except Exception: pass
-    log("  *** HU did not confirm app session after reset. ***")
-    return False
+    """Undo an attempt made by this process, including early preparation failures."""
+    log("== TEARDOWN: restoring HU diagnostic state ==")
+    for attempt in range(3):
+        if attempt:
+            time.sleep(1)
+        if _reconnect(h, log):
+            session = _read_byte(h, READ_ADS, "Session", log)
+            if session is not None:
+                break
+    else:
+        return False
+    if session == 1:
+        status = read_hu_status(h, log, session=session)
+        if status.normal:
+            return True
+        if not status.can_recover:
+            return False
+        return _restore_normal(h, log, restore_controls=True, reset=False,
+                               transport_active=status.transport_active)
+    if session == 2:
+        if not _ack(h, ACT_APP_MODE, "ActivateApplicationMode", log):
+            return False
+        if not _reconnect(h, log):
+            return False
+    elif session != 3:
+        return False
+    return _restore_normal(h, log, restore_controls=True, reset=session == 2)
 
 # ===================================================================== apply (port of nbt_apply)
 def _req(h, uds, label, log, expect_pos=True):
@@ -451,9 +583,34 @@ def _container_target(img):
         pass
     return None, None, None
 
+class HUStateError(RuntimeError):
+    """The HU could not be verified before or after an operation."""
+
+
 def apply_flash(h, img, *, reset_timeout, controller, lbn, fingerprint, tester_id, tp_period=None, log=print):
+    status = read_hu_status(h, log)
+    if not status.normal:
+        raise HUStateError("Flash blocked before any changes (%s). %s" % (status, RECOVERY_ADVICE))
+
+    # One owner for cleanup across GUI and CLI. A rejected read-only check
+    # above must never trigger a session change or reset.
+    try:
+        return _apply_flash(h, img, reset_timeout=reset_timeout, controller=controller,
+                            lbn=lbn, fingerprint=fingerprint, tester_id=tester_id,
+                            tp_period=tp_period, log=log)
+    finally:
+        try:
+            clean = teardown(h, log=log)
+        except Exception as exc:
+            raise HUStateError("Cleanup error: %s. %s" % (exc, RECOVERY_ADVICE)) from exc
+        if not clean:
+            raise HUStateError("Cleanup failed. %s" % RECOVERY_ADVICE)
+
+
+def _apply_flash(h, img, *, reset_timeout, controller, lbn, fingerprint, tester_id, tp_period, log):
     if not enter_progmode(h, reset_timeout, log=log):
-        log("\n  *** Did not reach bolo session 0x02 — ABORT, NOTHING written. ***"); return False
+        log("\n  *** Preparation failed. Stopping before file transfer. ***")
+        return False
     if not _l3_auth(h, controller, tester_id, log):
         return False
     h.start_tester_present(period=tp_period, log=log)
@@ -461,10 +618,10 @@ def apply_flash(h, img, *, reset_timeout, controller, lbn, fingerprint, tester_i
     _req(h, fr_write_fingerprint(fingerprint), "2E F15A fingerprint", log, expect_pos=False)
     r, ok = _req(h, fr_erase_memory(lbn), "31 FF00 eraseMemory(IE)", log)
     if not ok:
-        log("  *** erase rejected -> ABORT (live file untouched). ***"); teardown(h, log=log); return False
+        log("  *** Erase not confirmed. Aborting. ***"); return False
     r, ok = _req(h, fr_request_download(0, len(img)), "34 requestDownload", log)
     if not ok:
-        log("  *** requestDownload rejected -> ABORT. ***"); teardown(h, log=log); return False
+        log("  *** requestDownload rejected -> ABORT. ***"); return False
     block_size = parse_block_length(r)
     nblocks = (len(img) + block_size - 1) // block_size
     log("  maxNumberOfBlockLength -> %d-byte blocks; %d blocks" % (block_size, nblocks))
@@ -473,7 +630,7 @@ def apply_flash(h, img, *, reset_timeout, controller, lbn, fingerprint, tester_i
         chunk = img[off:off + block_size]
         ok, note = _xfer_block(h, seq, chunk)
         if not ok:
-            log("  *** transferData block %d/%d FAILED at %.1fs: %s -> ABORT (NOT committed). ***"
+            log("  *** transferData block %d/%d FAILED at %.1fs: %s -> ABORT. ***"
                 % (i + 1, nblocks, time.time() - t0, note)); return False
         if note: recovered += 1
         if (i % 50 == 0) or (i == nblocks - 1):
@@ -485,9 +642,10 @@ def apply_flash(h, img, *, reset_timeout, controller, lbn, fingerprint, tester_i
     if not ok:
         log("  *** transferExit rejected. ***"); return False
     r, ok = _req(h, fr_check_memory(lbn), "31 0202 checkMemory(ICV)", log)
-    if not ok:
-        log("  *** checkMemory NRC (LBN mismatch?) — proceeding to finalize. ***")
     _req(h, fr_routine(RID_DEPCHECK), "31 FF01 checkProgDeps", log, expect_pos=False)
+    if not ok:
+        log("  *** Memory check failed. File state is unverified. ***")
+        return False
     tgt, _nm, is_live = _container_target(img)
     if is_live:
         log("\n  *** WRITE SENT — LIVE-DIRECT to %s. Goes live next boot (no linkIStep). ***" % (tgt or "the live path"))
@@ -527,7 +685,10 @@ def discover(timeout=4.0):
 def read_vin(h):
     try:
         r = h.request(HU, bytes([0x22, 0xF1, 0x90]))
-        return r[3:].decode("latin1", "replace").strip("\x00 ") if not is_neg(r) else None
+        if not r or not r.startswith(b"\x62\xf1\x90"):
+            return None
+        vin = r[3:].decode("ascii").strip("\x00 ")
+        return vin if len(vin) == 17 and vin.isalnum() else None
     except Exception:
         return None
 
@@ -593,7 +754,7 @@ def main():
     print("\n=== nbt_optdebug_flash :: %s ===" % which)
     print("container : %d bytes -> %s  [%s]" % (len(img), tgt, "LIVE-DIRECT" if is_live else "STAGING"))
     print("gateway   : %s:%d   LBN=0x%X   controller=%s" % (host, a.port, lbn, controller.hex()))
-    print("VERSION   : container is 007.051.002 (== whole 007.xxx family). Do NOT use on a 001_05x unit.")
+    print("VERSION   : container is 007.051.002. Firmware compatibility is NOT verified.")
 
     if not a.commit:
         print("\nDRY-RUN (no --commit) — transmitting nothing. Planned sequence:")
@@ -607,11 +768,9 @@ def main():
                    "37                              (transferExit)",
                    "31 01 0202 12 44 %08X 00 00     (indicated checkMemory)" % lbn,
                    "31 01 FF01                      (checkProgDeps stub)",
-                   "[finalize] 100F ActivateApplicationMode -> clear energy/ext -> 11 01"]:
+                   "[finalize] restore controls and modes; verify HU state and transport fault"]:
             print("  " + ln)
-        print("\nLIVE-DIRECT: writes the running starter.cfg in place; goes live next boot. A bad cfg fails")
-        print("the next boot — recover with `--revert`. Run detached (setsid/nohup) so an SSH drop can't tear it.")
-        print("Re-run with --commit to flash.")
+        print("\nAn aborted operation can leave the display black. Do not use revert to exit transport mode.")
         return
 
     print("\nCOMMIT: flashing now.")
@@ -619,27 +778,19 @@ def main():
     try:
         live_vin = read_vin(h)
         if live_vin: print("  HU VIN: %s" % live_vin)
-    except Exception:
-        pass
-    wrote = False
-    try:
         wrote = apply_flash(h, img, reset_timeout=a.reset_timeout, controller=controller,
                             lbn=lbn, fingerprint=fingerprint, tester_id=tester_id, tp_period=a.tp_period)
+    except HUStateError as exc:
+        sys.exit("ERROR: %s" % exc)
     finally:
-        print()
-        try: h.stop_tester_present()
-        except Exception: pass
-        try: teardown(h)
-        except Exception as e: print("  [finalize warn] %s" % e)
-        try: h.close()
-        except Exception: pass
+        h.close()
     if wrote:
         if a.revert:
-            print("\n=== REVERT WRITE SENT — stock starter.cfg restored. Reboot + verify ssh/qconn are CLOSED. ===")
+            print("\nStock file sent. Check the display and verify that debug services are closed.")
         else:
             print("\n=== OPT_DEBUG WRITE SENT — wait ~50s for boot, then telnet/ssh root@HU (22/23/8000 open). ===")
     else:
-        print("\n=== ABORTED — existing starter.cfg intact, nothing committed ===")
+        sys.exit("Flash aborted. HU mode checks passed, but the file state is unverified. Check the log.")
 
 if __name__ == "__main__":
     main()

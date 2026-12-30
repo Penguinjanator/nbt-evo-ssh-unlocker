@@ -5,12 +5,42 @@ BMW **NBT-Evo** head unit. It flashes a patched `starter.cfg` (OPT_DEBUG
 `STOP` -> `RUN`) directly to the unit's live partition over the diagnostic
 network, and can also restore the stock config.
 
-> **Use at your own risk.** This writes to a unit inside a real car. A wrong or
-> version-mismatched file can leave the head unit unable to boot. Recover with
-> **Restore factory (revert)** first, then serial/eMMC as the last resort.
+> **Black screen or missing audio after an attempt?** Stop flashing. Even a
+> failure before file transfer can leave the head unit (HU) in a different
+> energy mode. **Restore factory (revert)** starts another flash.
+> [Check transport mode first](#black-screen-or-missing-audio).
 
-This tool **only enables SSH/debug access**. It does not touch certificates or
-FSC codes (see [Background](#background)).
+## Black screen or missing audio
+
+Users in [#3](https://github.com/Xayanix/nbt-evo-ssh-unlocker/issues/3),
+[#6](https://github.com/Xayanix/nbt-evo-ssh-unlocker/issues/6) and
+[#7](https://github.com/Xayanix/nbt-evo-ssh-unlocker/issues/7)
+reported active HU fault `026300` (transport mode). Some recovered through
+BMW ISTA's **Delete transport mode** service function. A black screen can have
+other causes, including an incompatible or incomplete file write.
+
+1. Park the vehicle and use regulated battery support. Keep the ENET cable
+   connected and close other diagnostic tools. Never interrupt programming.
+2. Open the GUI, click **Detect** or enter the gateway IP, then click **Test**.
+   This reads the VIN, diagnostic session, energy and extended modes, and checks
+   for active `026300`. A VIN alone only confirms communication.
+3. If the HU reports active `026300` or residual flash energy (`03`), check the
+   gateway address and select **Exit transport mode**. Type `EXIT` to confirm.
+   Leave the flash checkbox unchecked. The HU may restart.
+4. Verify the display, audio and normal sleep behavior. If the HU refuses the
+   request (`NRC 0x22`), a reading stays unknown, or symptoms persist, stop.
+   Save the log, redact the VIN before sharing it and use BMW ISTA or contact
+   a qualified technician.
+
+Recovery only targets the HU. It requires the default diagnostic session and
+complete mode and fault readings. It skips changes if the HU already reports
+normal operation. It never writes a file or clears stored faults. The checks
+require `session=01 energy=00 extended=00 026300=inactive` after recovery.
+They cannot confirm that the screen works or that a file is intact. A refused
+mode change stops recovery without a forced reset or a direct fallback write.
+
+The recovery changes have offline tests (`python -m unittest -v`). They
+still need validation on hardware.
 
 ---
 
@@ -24,8 +54,9 @@ FSC codes (see [Background](#background)).
 - After the reboot, `sshd` (22), `telnetd` (23) and `qconn` (8000) come up as
   **root** over OBD/ENET.
 
-Supported: **NBT-Evo 007.xxx** family (`007_001_016 / 030 / 039 / 049 / 051`).
-**Do NOT use on a `001_05x` unit** (different `starter.cfg`).
+The bundled configuration comes from **NBT-Evo 007.051.002**. The tool cannot
+verify firmware compatibility. Users have reported failures on `007.xxx`
+units too. **Do not use on an earlier NBT or a `001_05x` unit.**
 
 ---
 
@@ -57,8 +88,9 @@ Then open a **new** terminal so `python` / `py` resolve to the new install.
    - run `python nbt_ssh_unlock_gui.py`
 3. Click **Offline self-test** first. You should see `ALL PASS`.
 4. Connect the ENET cable and make sure your adapter has a `169.254.x.x` address.
-5. Click **Detect** (or type the gateway IP) and then **Test**. A valid unit
-   returns its VIN.
+5. Click **Detect** (or type the gateway IP) and then **Test**. An unknown
+   or abnormal HU state blocks both flash actions. Passing these checks
+   does not establish firmware compatibility.
 6. Tick **I understand the risk**.
 7. Click **Unlock SSH** and type `UNLOCK` to confirm.
 8. Wait ~50 seconds for the HU to reboot, then connect:
@@ -73,17 +105,14 @@ Then open a **new** terminal so `python` / `py` resolve to the new install.
 
 ## Restoring the factory config
 
-If the unit misbehaves after unlocking, or you simply want to close SSH again:
+Revert writes the bundled stock file. It cannot restore a backup of your
+original file. For a black screen, follow [the recovery checks](#black-screen-or-missing-audio).
+To close SSH on a working unit:
 
 1. Connect to the unit the same way.
 2. Tick the safety checkbox.
 3. Click **Restore factory (revert)** and type `REVERT`.
 4. Wait for the reboot and verify that SSH/telnet/qconn are closed.
-
-The revert uses the same LIVE-DIRECT path and writes the byte-exact stock
-`starter.cfg`.
-
----
 
 ## Advanced fields
 
@@ -91,7 +120,7 @@ Leave these at their defaults unless you know what you are doing.
 
 | Field | Default | Meaning |
 | --- | --- | --- |
-| Gateway address | *(empty)* | Empty = auto-discover via the 6811 broadcast; falls back to `169.254.199.99`. |
+| Gateway address | *(empty)* | Empty triggers discovery for Test and flash actions, with fallback to `169.254.199.99`. Recovery requires a visible address. |
 | Port | `6801` | HSFZ diagnostic port. |
 | LBN (hex) | `0` | Logical block number for erase / checkMemory. |
 | Tester ID (hex) | `00000000` | UDS tester address used in the L3 seed signature. |
@@ -111,7 +140,8 @@ Leave these at their defaults unless you know what you are doing.
    `37` transferExit, `31 0202` checkMemory.
 4. The container targets `/fs/sda0/opt/sys/etc/starter.cfg` **LIVE-DIRECT** and
    carries no signature record, so it is applied to the running filesystem.
-5. Finalize: ActivateApplicationMode, clear Energy/ExtendedMode, reset.
+5. On exit, restore communication and fault recording before clearing the modes.
+   Check mode readbacks before any reset and verify the resulting HU state.
 
 The offline **self-test** verifies the L3 key modulus hash, signs test seeds,
 and checks the SHA-256 of both inlined containers before any car is touched.
@@ -124,8 +154,8 @@ and checks the SHA-256 of both inlined containers before any car is touched.
 | --- | --- |
 | `No gateway detected` | Check the ENET cable, adapter link-local address (`169.254.x.x`), and firewall. |
 | Detect works but **Test** fails | Confirm the gateway IP/port and that nothing blocks TCP 6801. |
-| Flash aborted | Nothing was written; the existing `starter.cfg` is intact. Check the log. |
-| Unit does not boot after unlock | Run **Restore factory (revert)**; if that is impossible, recover over serial/eMMC. |
+| Flash aborted | Save the log. File state depends on when the operation stopped. Check the HU modes before doing anything else. |
+| Black screen, no audio or active `026300` | [Check transport mode](#black-screen-or-missing-audio). Avoid further flashes. |
 | Self-test fails | One of the bundled blobs/key is corrupted; re-download the tool. |
 
 ---
